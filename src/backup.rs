@@ -114,6 +114,23 @@ fn prepare(
     } else {
         0
     };
+    // Keep the manifest in physical order for exact restoration. Store new
+    // records in Morton order so nearby camera positions share pack pages.
+    let mut order = HashMap::new();
+    if spans.is_some() {
+        for (i, p) in b[..4096].as_chunks::<4>().0.iter().enumerate() {
+            let off = ((u32::from_be_bytes(*p) >> 8) as usize) * 4096;
+            if off != 0 {
+                let mut rank = 0;
+                for bit in 0..5 {
+                    rank |= ((i >> bit) & 1) << (2 * bit);
+                    rank |= ((i >> (bit + 5)) & 1) << (2 * bit + 1);
+                }
+                order.insert(off, rank + 1);
+            }
+        }
+    }
+    let mut ranks = Vec::new();
     for (a, z) in spans.unwrap_or_else(|| vec![(0, b.len())]) {
         let bytes = &b[a..z];
         let h = hash(bytes);
@@ -128,7 +145,17 @@ fn prepare(
         if data.is_empty() || data.len() >= bytes.len() {
             data = bytes.to_vec()
         }
+        ranks.push(if a == 0 {
+            0
+        } else {
+            order.get(&a).copied().unwrap_or(1025)
+        });
         objects.push((h, bytes.len().try_into()?, data))
+    }
+    if !order.is_empty() {
+        let mut pairs: Vec<_> = ranks.into_iter().zip(objects).collect();
+        pairs.sort_by_key(|(rank, _)| *rank);
+        objects = pairs.into_iter().map(|(_, obj)| obj).collect();
     }
     Ok(Work {
         entry: e,
@@ -237,11 +264,11 @@ fn backup(root: &Path, src: &Path, id: String, mode: &str, st: &mut Store) -> Re
             if w.objects.is_empty() {
                 reused += 1
             }
+            let i = (0..8).min_by_key(|&j| lens[j]).unwrap();
             for (h, orig, data) in w.objects {
                 if st.index.contains_key(&h) {
                     continue;
                 }
-                let i = (0..8).min_by_key(|&j| lens[j]).unwrap();
                 let l = Loc {
                     shard: i as u8,
                     off: lens[i],

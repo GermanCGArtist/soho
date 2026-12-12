@@ -1,59 +1,138 @@
-fn restore(st: &Store, s: &Snap, dst: &Path, zipout: bool) -> Result<()> {
-    let mut maps = HashMap::new();
-    for h in s.files.iter().flat_map(|e| &e.parts) {
-        let &(p, l) = st.index.get(h).context("missing object")?;
-        if l.len > 0
-            && let std::collections::hash_map::Entry::Vacant(slot) = maps.entry((p, l.shard))
-        {
-            let f = File::open(shard(&st.paths[p], l.shard as usize))?;
-            // Published packs are immutable. Never run repair alongside follow.
-            slot.insert(unsafe { memmap2::Mmap::map(&f)? });
+type PackCell = std::sync::OnceLock<std::io::Result<memmap2::Mmap>>;
+struct Reader<'a> {
+    st: &'a Store,
+    maps: Vec<PackCell>,
+}
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    data: &'a [u8],
+    size: usize,
+}
+thread_local! {
+    static DECODER:std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>>=const{std::cell::RefCell::new(None)};
+}
+impl Part<'_> {
+    fn write(self, out: &mut [u8]) -> Result<()> {
+        if self.size == self.data.len() {
+            out.copy_from_slice(self.data);
+            return Ok(());
+        }
+        DECODER.with(|slot| -> Result<()> {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(zstd::bulk::Decompressor::new()?)
+            }
+            let n = slot
+                .as_mut()
+                .unwrap()
+                .decompress_to_buffer(self.data, out)?;
+            ensure!(n == out.len(), "short decoded object");
+            Ok(())
+        })
+    }
+}
+impl<'a> Reader<'a> {
+    fn new(st: &'a Store) -> Self {
+        Self {
+            st,
+            maps: (0..st.paths.len() * 8)
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
         }
     }
+    fn part(&self, h: &H) -> Result<Part<'_>> {
+        let (p, l) = self.st.locate(h)?;
+        ensure!(l.shard < 8, "invalid shard");
+        if l.len == 0 {
+            ensure!(l.orig == 0, "empty object");
+            return Ok(Part { data: &[], size: 0 });
+        }
+        let map = self.maps[p * 8 + l.shard as usize]
+            .get_or_init(|| {
+                let f = File::open(shard(&self.st.paths[p], l.shard as usize))?;
+                // Published packs are immutable for the lifetime of this reader.
+                unsafe { memmap2::Mmap::map(&f) }
+            })
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("mapping pack: {e}"))?;
+        let data = map
+            .get(l.off as usize..)
+            .and_then(|b| b.get(..l.len as usize))
+            .context("short pack")?;
+        Ok(Part {
+            data,
+            size: l.orig as usize,
+        })
+    }
+}
+fn assemble(e: &Entry, parts: &[Part<'_>]) -> Result<Vec<u8>> {
+    let mut b = vec![0; e.size as usize];
+    let mut tail = &mut b[..];
+    for part in parts {
+        let (out, next) = tail
+            .split_at_mut_checked(part.size)
+            .context("oversized part")?;
+        part.write(out)?;
+        tail = next;
+    }
+    ensure!(
+        tail.is_empty() && hash(&b) == e.digest,
+        "failed hash {}",
+        e.name
+    );
+    Ok(b)
+}
+fn restore(st: &Store, s: &Snap, dst: &Path, zipout: bool) -> Result<()> {
+    let reader = Reader::new(st);
+    let depth = std::env::var("SOHO_READ_AHEAD")
+        .unwrap_or_else(|_| "2".into())
+        .parse::<usize>()?;
+    ensure!(depth <= 16, "read ahead must be 0..16");
     let mut zip = if zipout {
         Some(zip::ZipWriter::new(BufWriter::new(File::create_new(dst)?)))
     } else {
         fs::create_dir(dst)?;
         None
     };
-    for batch in s.files.chunks(32) {
+    let prepare = |batch: &[Entry]| {
+        batch
+            .par_iter()
+            .map(|e| {
+                e.parts
+                    .iter()
+                    .map(|h| {
+                        let part = reader.part(h)?;
+                        if depth != 0 {
+                            for page in part.data.chunks(4096) {
+                                std::hint::black_box(page[0]);
+                            }
+                        }
+                        Ok(part)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut consume = |batch: &[Entry], plans: Vec<Vec<Part<'_>>>| -> Result<()> {
         let outputs = batch
             .par_iter()
-            .map(|e| -> Result<Vec<u8>> {
+            .zip(plans)
+            .map(|(e, parts)| -> Result<Vec<u8>> {
                 safe(&e.name)?;
-                let mut b = Vec::with_capacity(e.size as usize);
-                for h in &e.parts {
-                    let (p, l) = st.index[h];
-                    if l.len == 0 {
-                        continue;
-                    }
-                    let data = maps[&(p, l.shard)]
-                        .get(l.off as usize..l.off as usize + l.len as usize)
-                        .context("short pack")?;
-                    if l.orig == l.len {
-                        b.extend_from_slice(data)
-                    } else {
-                        b.extend(zstd::bulk::decompress(data, l.orig as usize)?)
-                    }
+                let b = assemble(e, &parts)?;
+                if zipout {
+                    return Ok(b);
                 }
-                ensure!(
-                    b.len() as u64 == e.size && hash(&b) == e.digest,
-                    "failed hash {}",
-                    e.name
-                );
-                if !zipout {
-                    let out = dst.join(&e.name);
-                    if e.name.ends_with('/') {
-                        fs::create_dir_all(out)?
-                    } else {
-                        fs::create_dir_all(out.parent().unwrap())?;
-                        File::create_new(&out)
-                            .with_context(|| format!("creating {}", out.display()))?
-                            .write_all(&b)?;
-                    }
-                    b = vec![]
+                let out = dst.join(&e.name);
+                if e.name.ends_with('/') {
+                    fs::create_dir_all(out)?
+                } else {
+                    fs::create_dir_all(out.parent().unwrap())?;
+                    File::create_new(&out)
+                        .with_context(|| format!("creating {}", out.display()))?
+                        .write_all(&b)?;
                 }
-                Ok(b)
+                Ok(vec![])
             })
             .collect::<Result<Vec<_>>>()?;
         if let Some(z) = zip.as_mut() {
@@ -68,6 +147,27 @@ fn restore(st: &Store, s: &Snap, dst: &Path, zipout: bool) -> Result<()> {
                 }
             }
         }
+        Ok(())
+    };
+    if depth == 0 {
+        for batch in s.files.chunks(32) {
+            consume(batch, prepare(batch)?)?;
+        }
+    } else {
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(depth);
+            scope.spawn(move || {
+                for batch in s.files.chunks(32) {
+                    if tx.send((batch, prepare(batch))).is_err() {
+                        break;
+                    }
+                }
+            });
+            for (batch, plans) in rx {
+                consume(batch, plans?)?
+            }
+            Ok(())
+        })?;
     }
     if let Some(z) = zip {
         z.finish()?.flush()?

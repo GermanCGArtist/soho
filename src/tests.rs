@@ -1,4 +1,60 @@
 use super::*;
+#[test]
+fn cache_is_byte_bounded_and_promotes_hits() {
+    let mut c = ChunkCache::new(4);
+    c.put((0, 0), Arc::from([1, 2]));
+    c.put((1, 0), Arc::from([3, 4]));
+    assert!(c.get((0, 0)).is_some());
+    c.put((2, 0), Arc::from([5, 6]));
+    assert!(c.get((1, 0)).is_none());
+    c.put((3, 0), Arc::from([0; 5]));
+    assert_eq!(c.used, 4);
+    let mut disabled = ChunkCache::new(0);
+    disabled.put((1, 0), Arc::from([1]));
+    assert!(disabled.items.is_empty());
+}
+
+#[test]
+fn replay_negative_coordinates_and_corruption() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "soho-replay-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let input = root.join("input");
+    let repo = root.join("repo");
+    fs::create_dir_all(&input)?;
+    fs::create_dir(&repo)?;
+    let mut b = region();
+    b.copy_within(0..4, 4092);
+    b[..4].fill(0);
+    fs::write(input.join("r.-1.-1.mca"), b)?;
+    let mut st = Store::default();
+    backup(&repo, &input, "view".into(), "zstd", &mut st)?;
+    build_index(&repo)?;
+    let st = open_restore(&repo, "view")?;
+    assert!(st.mapped.is_some());
+    let h = st.snaps[0].files[0].parts[1];
+    let (p, l) = st.locate(&h)?;
+    {
+        let t = Terrain::new(&st, &st.snaps[0], ".")?;
+        assert_eq!(&*t.read((-1, -1))?.unwrap(), &[42]);
+        assert!(t.read((-2, -1))?.is_none());
+        assert!(t.read((0, 0))?.is_none());
+    }
+    let pack = shard(&st.paths[p], l.shard as usize);
+    let mut bytes = fs::read(&pack)?;
+    bytes[l.off as usize] ^= 1;
+    fs::write(pack, bytes)?;
+    let t = Terrain::new(&st, &st.snaps[0], ".")?;
+    assert!(t.read((-1, -1)).is_err());
+    drop(t);
+    drop(st);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
 fn region() -> Vec<u8> {
     let mut b = vec![0; 16384];
     b[2] = 2;

@@ -41,6 +41,7 @@ struct Snap {
 }
 #[derive(Default)]
 struct Store {
+    mapped: Option<MappedIndex>,
     index: HashMap<H, (usize, Loc)>,
     paths: Vec<PathBuf>,
     snaps: Vec<Snap>,
@@ -163,6 +164,9 @@ fn safe(n: &str) -> Result<()> {
     Ok(())
 }
 include!("restore.rs");
+include!("index.rs");
+include!("mapped.rs");
+include!("replay.rs");
 include!("trial.rs");
 include!("audit.rs");
 include!("follow.rs");
@@ -188,7 +192,7 @@ fn main() -> Result<()> {
     let a = std::env::args().skip(1).collect::<Vec<_>>();
     if a.is_empty() || matches!(a[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "Soho {}\n  soho init REPO\n  soho backup REPO INPUT ID [zstd|whole|chunk]\n  soho restore REPO ID NEW_FOLDER_OR_ZIP\n  soho list|stats|audit|verify|repair REPO\n  soho benchmark|measure REPO DAYS_DIRECTORY\n  soho trial OLD.zip NEW.zip\n  soho follow REPO DAYS_DIRECTORY SCRATCH_PREFIX",
+            "Soho {}\n  soho init REPO\n  soho backup REPO INPUT ID [zstd|whole|chunk]\n  soho restore REPO ID NEW_FOLDER_OR_ZIP\n  soho replay REPO ID REGION_DIR [--cache-mib N]\n  soho index|list|stats|audit|verify|repair REPO\n  soho benchmark|measure REPO DAYS_DIRECTORY\n  soho trial OLD.zip NEW.zip\n  soho follow REPO DAYS_DIRECTORY SCRATCH_PREFIX",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -237,11 +241,20 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let mut st = open(root)?;
+    let start = Instant::now();
+    if a[0] == "index" {
+        return build_index(root);
+    }
+    let mut st = if matches!(a[0].as_str(), "restore" | "replay") {
+        open_restore(root, a.get(2).context("missing ID")?)?
+    } else {
+        open(root)?
+    };
     st.snaps.sort_by(|a, b| a.id.cmp(&b.id));
     let arg = |i: usize| a.get(i).context("missing argument");
     match a[0].as_str() {
         "restore" => {
+            let opened = start.elapsed();
             let id = arg(2)?;
             let dst = arg(3)?;
             restore(
@@ -252,8 +265,12 @@ fn main() -> Result<()> {
                     .context("unknown snapshot")?,
                 Path::new(dst),
                 dst.ends_with(".zip"),
-            )?
+            )?;
+            if std::env::var_os("SOHO_TIMING").is_some() {
+                eprintln!("open={opened:?} restore={:?}", start.elapsed() - opened);
+            }
         }
+        "replay" => replay(&st, st.snaps.first().context("unknown snapshot")?, &a)?,
         "audit" => audit(&st)?,
         "measure" => run(&st, root, Path::new(arg(2)?))?,
         "benchmark" => {
