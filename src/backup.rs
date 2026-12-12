@@ -1,0 +1,302 @@
+// Cover all input bytes, including free sectors. Invalid layouts stay opaque.
+fn ranges(b: &[u8]) -> Option<Vec<(usize, usize)>> {
+    if b.len() < 8192 || !b.len().is_multiple_of(4096) {
+        return None;
+    }
+    let mut v = vec![];
+    for p in b[..4096].as_chunks::<4>().0 {
+        let w = u32::from_be_bytes(*p) as usize;
+        if w == 0 {
+            continue;
+        }
+        let a = (w >> 8) * 4096;
+        let end = a + (w & 255) * 4096;
+        if a < 8192 || end > b.len() || a >= end {
+            return None;
+        }
+        let n = u32::from_be_bytes(b[a..a + 4].try_into().ok()?) as usize;
+        if n == 0 || a + 4 + n > end {
+            return None;
+        }
+        v.push((a, a + 4 + n, end))
+    }
+    v.sort_unstable();
+    let mut r = vec![(0, 8192)];
+    let mut prev = 8192;
+    for (a, e, end) in v {
+        if a < prev {
+            return None;
+        }
+        if a > prev {
+            r.push((prev, a))
+        }
+        r.push((a, e));
+        if e < end {
+            r.push((e, end))
+        }
+        prev = end
+    }
+    if prev < b.len() {
+        r.push((prev, b.len()))
+    }
+    Some(r)
+}
+struct Work {
+    entry: Entry,
+    objects: Vec<(H, u32, Vec<u8>)>,
+    chunks: usize,
+}
+fn prepare(
+    name: String,
+    mut b: Vec<u8>,
+    zip: Option<(zip::CompressionMethod, u64, u32)>,
+    old: Option<&Entry>,
+    idx: &HashMap<H, (usize, Loc)>,
+    mode: &str,
+) -> Result<Work> {
+    let mut raw = None;
+    let mut crc = 0;
+    let reused = |o: &Entry| Work {
+        entry: o.clone(),
+        objects: vec![],
+        chunks: 0,
+    };
+    if let Some((codec, size, c)) = zip {
+        crc = c;
+        match codec {
+            zip::CompressionMethod::Stored => {}
+            zip::CompressionMethod::Deflated => {
+                raw = Some(hash(&b));
+                if let Some(o) = old.filter(|o| o.raw == raw && o.size == size && o.crc == crc) {
+                    return Ok(reused(o));
+                }
+                let mut d = Vec::with_capacity(size as usize);
+                flate2::read::DeflateDecoder::new(&b[..])
+                    .take(size + 1)
+                    .read_to_end(&mut d)?;
+                b = d
+            }
+            _ => bail!("unsupported ZIP codec"),
+        };
+        ensure!(
+            b.len() as u64 == size && crc32fast::hash(&b) == crc,
+            "invalid ZIP entry {name}"
+        );
+    }
+    let digest = hash(&b);
+    if let Some(o) = old.filter(|o| o.digest == digest) {
+        let mut w = reused(o);
+        w.entry.raw = raw;
+        w.entry.crc = crc;
+        return Ok(w);
+    }
+    let mut e = Entry {
+        name,
+        digest,
+        size: b.len() as u64,
+        raw,
+        crc,
+        parts: vec![],
+    };
+    let mut objects = vec![];
+    let spans = if mode != "whole" && e.name.ends_with(".mca") {
+        ranges(&b)
+    } else {
+        None
+    };
+    let chunks = if spans.is_some() {
+        b[..4096]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| *p != &[0; 4])
+            .count()
+    } else {
+        0
+    };
+    for (a, z) in spans.unwrap_or_else(|| vec![(0, b.len())]) {
+        let bytes = &b[a..z];
+        let h = hash(bytes);
+        e.parts.push(h);
+        if idx.contains_key(&h) {
+            continue;
+        }
+        let mut data = vec![];
+        if mode != "chunk" && bytes.len() > 32 {
+            data = zstd::bulk::compress(bytes, 1)?
+        }
+        if data.is_empty() || data.len() >= bytes.len() {
+            data = bytes.to_vec()
+        }
+        objects.push((h, bytes.len().try_into()?, data))
+    }
+    Ok(Work {
+        entry: e,
+        objects,
+        chunks,
+    })
+}
+fn backup(root: &Path, src: &Path, id: String, mode: &str, st: &mut Store) -> Result<()> {
+    let start = Instant::now();
+    ensure!(!st.snaps.iter().any(|s| s.id == id), "duplicate snapshot");
+    ensure!(matches!(mode, "whole" | "chunk" | "zstd"), "unknown mode");
+    safe(&id)?;
+    ensure!(!id.contains('/'), "bad snapshot id");
+    let mut files = vec![];
+    let mut archive = None;
+    if src.is_dir() {
+        ensure!(
+            !root.canonicalize()?.starts_with(src.canonicalize()?),
+            "repo inside input"
+        );
+        for p in walkdir::WalkDir::new(src).min_depth(1) {
+            let p = p?;
+            ensure!(!p.file_type().is_symlink(), "symlink");
+            let mut n = p
+                .path()
+                .strip_prefix(src)?
+                .to_str()
+                .context("non UTF-8")?
+                .replace('\\', "/");
+            if p.file_type().is_dir() {
+                n.push('/')
+            }
+            files.push(n)
+        }
+    } else {
+        archive = Some(ZipArchive::new(File::open(src)?)?)
+    }
+    let count = archive.as_ref().map_or(files.len(), |a| a.len());
+    let dir = root.join("pending");
+    fs::create_dir(&dir)?;
+    let used = usage(root)?;
+    let mut s = Snap {
+        id,
+        ..Default::default()
+    };
+    let mut old = HashMap::new();
+    if let Some(prev) = st.snaps.iter().max_by_key(|s| &s.id) {
+        for e in &prev.files {
+            old.insert(e.name.clone(), e);
+        }
+    }
+    let mut writers = (0..8)
+        .map(|i| File::create_new(shard(&dir, i)).map(|f| BufWriter::with_capacity(BLOCK, f)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut lens = [0u64; 9];
+    let mut sums = vec![blake3::Hasher::new(); 8];
+    let mut names = HashSet::new();
+    let mut chunks = 0;
+    let mut reused = 0;
+    for first in (0..count).step_by(32) {
+        let mut batch = vec![];
+        for i in first..count.min(first + 32) {
+            let (name, b, codec) = if let Some(ar) = archive.as_mut() {
+                let mut f = ar.by_index_raw(i)?;
+                ensure!(
+                    f.size() < 1 << 30 && f.compressed_size() < 1 << 30,
+                    "entry too large"
+                );
+                ensure!(
+                    f.name_raw() == f.name().as_bytes()
+                        && !f.encrypted()
+                        && !f.is_symlink()
+                        && (!f.is_dir() || f.size() == 0),
+                    "encrypted, linked, malformed directory or non UTF-8 entry"
+                );
+                let mut v = Vec::with_capacity(f.compressed_size() as usize);
+                f.read_to_end(&mut v)?;
+                (
+                    f.name().to_owned(),
+                    v,
+                    Some((f.compression(), f.size(), f.crc32())),
+                )
+            } else {
+                let n = files.get(i).context("missing input")?.clone();
+                let b = if n.ends_with('/') {
+                    vec![]
+                } else {
+                    ensure!(src.join(&n).metadata()?.len() < 1 << 30, "file too large");
+                    fs::read(src.join(&n))?
+                };
+                (n, b, None)
+            };
+            safe(&name)?;
+            ensure!(names.insert(name.clone()), "duplicate name");
+            batch.push((name, b, codec))
+        }
+        let results = batch
+            .into_par_iter()
+            .map(|(name, b, codec)| {
+                let prev = old.get(&name).copied();
+                prepare(name, b, codec, prev, &st.index, mode)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for w in results {
+            chunks += w.chunks;
+            if w.objects.is_empty() {
+                reused += 1
+            }
+            for (h, orig, data) in w.objects {
+                if st.index.contains_key(&h) {
+                    continue;
+                }
+                let i = (0..8).min_by_key(|&j| lens[j]).unwrap();
+                let l = Loc {
+                    shard: i as u8,
+                    off: lens[i],
+                    len: data.len().try_into()?,
+                    orig,
+                };
+                lens[i] += data.len() as u64;
+                ensure!(
+                    used + lens.iter().sum::<u64>() + *lens.iter().max().unwrap() < 375_000_000_000,
+                    "storage budget"
+                );
+                writers[i].write_all(&data)?;
+                sums[i].update(&data);
+                st.index.insert(h, (st.paths.len(), l));
+                s.new.push((h, l));
+            }
+            s.files.push(w.entry);
+        }
+        space(root, *lens.iter().max().unwrap())?;
+    }
+    for (mut w, h) in writers.into_iter().zip(sums) {
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        s.checks
+            .push((w.get_ref().metadata()?.len(), *h.finalize().as_bytes()))
+    }
+    lens[8] = *lens.iter().max().unwrap();
+    xor(&dir, &lens, 8, &shard(&dir, 8))?;
+    s.checks.push(check(&shard(&dir, 8))?);
+    let b = zstd::encode_all(&bincode::serialize(&s)?[..], 1)?;
+    ensure!(
+        usage(root)? + 2 * (b.len() as u64) < 378_000_000_000,
+        "budget"
+    );
+    for n in ["manifest", "mirror"] {
+        let mut f = File::create_new(dir.join(n))?;
+        f.write_all(&b)?;
+        f.sync_all()?
+    }
+    {
+        for (i, expected) in s.checks.iter().enumerate() {
+            ensure!(check(&shard(&dir, i))? == *expected, "pack mismatch")
+        }
+        for name in ["manifest", "mirror"] {
+            ensure!(fs::read(dir.join(name))? == b, "manifest mismatch")
+        }
+    }
+    let path = root.join(hex(hash(&b)));
+    fs::rename(&dir, &path)?;
+    println!(
+        "{}",
+        serde_json::json!({"id":s.id,"input":src.metadata()?.len(),"world":s.files.iter().map(|e|e.size).sum::<u64>(),"new_bytes":lens[..8].iter().sum::<u64>(),"parity":lens[8],"metadata":2*b.len(),"total":usage(root)?,"seconds":start.elapsed().as_secs_f64(),"objects":s.new.len(),"reused_files":reused,"scanned_chunks":chunks})
+    );
+    s.new = vec![];
+    st.paths.push(path);
+    st.snaps.push(s);
+    Ok(())
+}
