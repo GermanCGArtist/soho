@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"soho_smoke","version":"1.0.0","entrypoints":{"preLaunch":["smoke.Probe"]}}

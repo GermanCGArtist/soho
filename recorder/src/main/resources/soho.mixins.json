@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "package": "dev.soho.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "ChunkMixin",
+    "ServerMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

@@ -1,0 +1,22 @@
+plugins { id 'net.fabricmc.fabric-loom' version '1.19-SNAPSHOT' }
+version = '0.1.0+mc26.3'
+group = 'dev.soho'
+repositories { mavenCentral() }
+dependencies {
+    minecraft 'com.mojang:minecraft:26.3'
+    implementation 'net.fabricmc:fabric-loader:0.20.1'
+}
+java { toolchain.languageVersion = JavaLanguageVersion.of(25) }
+jar { from('../LICENSE') }
+
+
+tasks.register('probeJar', Jar) { from sourceSets.test.output; archiveClassifier = 'test'; destinationDirectory = layout.buildDirectory.dir('smoke/mods') }
+tasks.register('smoke', JavaExec) {
+    dependsOn testClasses, jar, probeJar
+    classpath = configurations.testRuntimeClasspath
+    mainClass = 'net.fabricmc.loader.impl.launch.knot.KnotServer'
+    workingDir = layout.buildDirectory.dir('smoke').get().asFile
+    doFirst { workingDir.mkdirs(); project.copy { from tasks.jar.archiveFile; into new File(workingDir,'mods') } }
+    args '--help'
+}
+
