@@ -219,12 +219,15 @@ fn main() -> Result<()> {
         ensure!(valid, "no valid Soho generation found");
         fs::write(&marker, b"1")?;
     }
-    let lock = File::options()
+    let mut lock = File::options()
         .read(true)
         .write(true)
         .open(root.join("SOHO"))?;
     fs2::FileExt::try_lock_exclusive(&lock)?;
-    ensure!(fs::read(root.join("SOHO"))? == b"1", "unknown version");
+    // On Windows a second handle cannot read a locked range, even in this process.
+    let mut version = Vec::new();
+    lock.read_to_end(&mut version)?;
+    ensure!(version == b"1", "unknown version");
     if matches!(a[0].as_str(), "verify" | "repair") {
         for p in root.read_dir()? {
             let p = p?.path();
