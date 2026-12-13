@@ -49,6 +49,36 @@ struct Region<'a> {
     entry: &'a Entry,
     slots: OnceLock<Result<Box<[u16; 1024]>, String>>,
 }
+/// Read one object and check its hash.
+fn read_object(reader: &Reader, h: &H) -> Result<Vec<u8>> {
+    let part = reader.part(h)?;
+    let mut b = vec![0; part.size];
+    part.write(&mut b)?;
+    ensure!(hash(&b) == *h, "bad object");
+    Ok(b)
+}
+/// For each of the 1024 header slots of a chunked region file, the index of its record in
+/// `parts` (0 = no chunk).
+fn region_slots(reader: &Reader, parts: &[H]) -> Result<Box<[u16; 1024]>> {
+    let head = read_object(reader, &parts[0])?;
+    ensure!(head.len() == 8192, "invalid region header");
+    let mut offsets = HashMap::new();
+    let mut pos = 8192usize;
+    for (i, h) in parts.iter().enumerate().skip(1) {
+        if pos.is_multiple_of(4096) {
+            offsets.insert(pos, i as u16);
+        }
+        pos += reader.st.locate(h)?.1.orig as usize;
+    }
+    let mut slots = Box::new([0; 1024]);
+    for (i, p) in head[..4096].as_chunks::<4>().0.iter().enumerate() {
+        let off = (u32::from_be_bytes(*p) >> 8) as usize * 4096;
+        if off != 0 {
+            slots[i] = *offsets.get(&off).context("missing chunk offset")?;
+        }
+    }
+    Ok(slots)
+}
 struct Terrain<'a> {
     reader: Reader<'a>,
     files: HashMap<&'a str, &'a Entry>,
@@ -95,34 +125,6 @@ impl<'a> Terrain<'a> {
             prefix,
         })
     }
-    fn object(&self, h: &H) -> Result<Vec<u8>> {
-        let part = self.reader.part(h)?;
-        let mut b = vec![0; part.size];
-        part.write(&mut b)?;
-        ensure!(hash(&b) == *h, "bad replay object");
-        Ok(b)
-    }
-    fn slots(&self, reg: &Region) -> Result<Box<[u16; 1024]>> {
-        let parts = &reg.entry.parts;
-        let head = self.object(&parts[0])?;
-        ensure!(head.len() == 8192, "invalid region header");
-        let mut offsets = HashMap::new();
-        let mut pos = 8192usize;
-        for (i, h) in parts.iter().enumerate().skip(1) {
-            if pos.is_multiple_of(4096) {
-                offsets.insert(pos, i as u16);
-            }
-            pos += self.reader.st.locate(h)?.1.orig as usize;
-        }
-        let mut slots = Box::new([0; 1024]);
-        for (i, p) in head[..4096].as_chunks::<4>().0.iter().enumerate() {
-            let off = (u32::from_be_bytes(*p) >> 8) as usize * 4096;
-            if off != 0 {
-                slots[i] = *offsets.get(&off).context("missing chunk offset")?;
-            }
-        }
-        Ok(slots)
-    }
     fn read(&self, (x, z): Coord) -> Result<Option<Payload>> {
         let Some(reg) = self.regions.get(&(x.div_euclid(32), z.div_euclid(32))) else {
             return Ok(None);
@@ -130,7 +132,7 @@ impl<'a> Terrain<'a> {
         let slot = (x.rem_euclid(32) + 32 * z.rem_euclid(32)) as usize;
         let parts = &reg.entry.parts;
         let record = if parts.len() == 1 {
-            let b = self.object(&parts[0])?;
+            let b = read_object(&self.reader, &parts[0])?;
             let Some(chunk) = record(&b, slot * 4) else {
                 return Ok(None);
             };
@@ -138,56 +140,69 @@ impl<'a> Terrain<'a> {
         } else {
             let slots = reg
                 .slots
-                .get_or_init(|| self.slots(reg).map_err(|e| e.to_string()))
+                .get_or_init(|| {
+                    region_slots(&self.reader, &reg.entry.parts).map_err(|e| e.to_string())
+                })
                 .as_ref()
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let index = slots[slot] as usize;
             if index == 0 {
                 return Ok(None);
             }
-            self.object(&parts[index])?
+            read_object(&self.reader, &parts[index])?
         };
-        ensure!(
-            record.len() >= 5
-                && u32::from_be_bytes(record[..4].try_into()?) as usize == record.len() - 4,
-            "invalid chunk length"
-        );
         let external;
-        let data = if record[4] & 128 != 0 {
+        let mcc = if record.len() >= 5 && record[4] & 128 != 0 {
             let e = self
                 .files
                 .get(format!("c.{x}.{z}.mcc").as_str())
                 .context("missing external chunk")?;
-            external = self.object(&e.parts[0])?;
-            &external[..]
+            external = read_object(&self.reader, &e.parts[0])?;
+            Some(&external[..])
         } else {
-            &record[5..]
+            None
         };
-        let mut nbt = vec![];
-        const LIMIT: u64 = 64 << 20;
-        match record[4] & 127 {
-            1 => {
-                flate2::read::GzDecoder::new(data)
-                    .take(LIMIT + 1)
-                    .read_to_end(&mut nbt)?;
-            }
-            2 => {
-                flate2::read::ZlibDecoder::new(data)
-                    .take(LIMIT + 1)
-                    .read_to_end(&mut nbt)?;
-            }
-            3 => {
-                ensure!(data.len() <= LIMIT as usize, "large raw chunk");
-                nbt.extend_from_slice(data);
-            }
-            c => bail!("unsupported Minecraft compression {c} at {x},{z}"),
-        }
-        ensure!(
-            !nbt.is_empty() && nbt.len() <= LIMIT as usize,
-            "invalid NBT size"
-        );
+        let nbt = record_nbt(&record, mcc).with_context(|| format!("chunk {x},{z}"))?;
         Ok(Some(nbt.into()))
     }
+}
+/// Uncompressed NBT of one chunk record (`[length][codec][data]`). `mcc` is the content of the
+/// external file, for records that point to one.
+fn record_nbt(record: &[u8], mcc: Option<&[u8]>) -> Result<Vec<u8>> {
+    ensure!(
+        record.len() >= 5
+            && u32::from_be_bytes(record[..4].try_into()?) as usize == record.len() - 4,
+        "invalid chunk length"
+    );
+    let data = if record[4] & 128 != 0 {
+        mcc.context("missing external chunk")?
+    } else {
+        &record[5..]
+    };
+    let mut nbt = vec![];
+    const LIMIT: u64 = 64 << 20;
+    match record[4] & 127 {
+        1 => {
+            flate2::read::GzDecoder::new(data)
+                .take(LIMIT + 1)
+                .read_to_end(&mut nbt)?;
+        }
+        2 => {
+            flate2::read::ZlibDecoder::new(data)
+                .take(LIMIT + 1)
+                .read_to_end(&mut nbt)?;
+        }
+        3 => {
+            ensure!(data.len() <= LIMIT as usize, "large raw chunk");
+            nbt.extend_from_slice(data);
+        }
+        c => bail!("unsupported Minecraft compression {c}"),
+    }
+    ensure!(
+        !nbt.is_empty() && nbt.len() <= LIMIT as usize,
+        "invalid NBT size"
+    );
+    Ok(nbt)
 }
 #[derive(Deserialize)]
 struct Request {

@@ -42,7 +42,10 @@ fn cli_can_reopen_repository_after_locking() {
     );
     fs::write(root.join("repo/restore.soho-map1"), b"broken index").unwrap();
     run(&["restore", "repo", "second", "mapped-fallback"]);
-    assert_eq!(fs::read(root.join("mapped-fallback/level.dat")).unwrap(), b"fixture");
+    assert_eq!(
+        fs::read(root.join("mapped-fallback/level.dat")).unwrap(),
+        b"fixture"
+    );
     for item in root.join("repo").read_dir().unwrap() {
         let p = item.unwrap().path();
         if p.extension().is_some_and(|x| x == "soho-idx1") {

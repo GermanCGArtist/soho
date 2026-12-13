@@ -74,7 +74,8 @@ fn compile_map(root: &Path) -> Result<()> {
     println!("{} mapped index bytes", header.len() + rows.len() + 32);
     Ok(())
 }
-fn mapped_open(root: &Path, id: &str) -> Result<Store> {
+/// The mapped index of all generations, with the (directory name, snapshot id) of each.
+fn map_load(root: &Path) -> Result<(Store, Vec<(String, String)>)> {
     let f = File::open(root.join(MAP_NAME))?;
     // The exclusive repo lock prevents replacement by other Soho commands.
     let bytes = unsafe { memmap2::Mmap::map(&f)? };
@@ -96,23 +97,28 @@ fn mapped_open(root: &Path, id: &str) -> Result<Store> {
         slots > 0 && slots <= (n - offset) / 4 && (n - offset - slots * 4).is_multiple_of(ROW),
         "bad table"
     );
-    let p = names
-        .iter()
-        .position(|(_, s)| s == id)
-        .context("missing snapshot")?;
-    let (mut s, _) = meta(&paths[p])?;
-    ensure!(s.id == id, "wrong snapshot");
-    s.new = vec![];
-    Ok(Store {
+    let st = Store {
         paths,
-        snaps: vec![s],
         mapped: Some(MappedIndex {
             bytes,
             offset,
             slots,
         }),
         ..Store::default()
-    })
+    };
+    Ok((st, names))
+}
+fn mapped_open(root: &Path, id: &str) -> Result<Store> {
+    let (mut st, names) = map_load(root)?;
+    let p = names
+        .iter()
+        .position(|(_, s)| s == id)
+        .context("missing snapshot")?;
+    let (mut s, _) = meta(&st.paths[p])?;
+    ensure!(s.id == id, "wrong snapshot");
+    s.new = vec![];
+    st.snaps = vec![s];
+    Ok(st)
 }
 impl Store {
     fn locate(&self, h: &H) -> Result<(usize, Loc)> {
