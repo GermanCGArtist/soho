@@ -41,6 +41,10 @@ serving dimensions/minecraft/overworld/region/ with 256 MiB RAM cache
 
 The first line comes from Soho on standard error.
 
+## What you should see
+
+One line per requested chunk with its NBT size or `absent`, then the statistics line, and exit code 0.
+
 ## Protocol
 
 1. Start the process:

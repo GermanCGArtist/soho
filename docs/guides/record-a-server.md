@@ -24,7 +24,7 @@ backup. This release has no renderer, and Soho has no command that reads or play
 
 To record without player positions:
 
-```text
+```sh
 java -Dsoho.noPlayers=true -jar server.jar nogui
 ```
 
@@ -50,11 +50,23 @@ A segment is finished after about 15 minutes, after 128 MiB of raw events, or at
 2. Check that the numbers start at 0 and have no gap.
 3. Check each segment against its `.sha256` file, for example in the session folder:
 
-   ```text
+   ```sh
    sha256sum -c *.sha256
    ```
 
 4. Look into a stopped session without `CLOSED`, any `INCOMPLETE` file, errors in the server log and gaps.
+
+## What you should see
+
+A `[Soho] Recording to ...` line at server start, finished `.soh.gz` segments with `.sha256` files while the server
+runs, and after a clean shutdown a `CLOSED` file in the session folder.
+
+## If recording stops
+
+The log shows `[Soho] RECORDING STOPPED. History incomplete: ...`, and Soho tries to write the reason to the file
+`INCOMPLETE`. The server keeps running without recording. Recording starts again only with a server restart, in a new
+session folder. Depending on where the error happened, that shutdown can hang; if it does not finish, end the server
+process after you confirmed that the world was saved. Make a fresh backup, because the history has a gap.
 
 ## Limits and risks
 

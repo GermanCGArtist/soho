@@ -35,8 +35,9 @@ Goal: turn a snapshot back into a world, and confirm that it works.
 
 Nothing on success. Soho checks the hash of every file before it writes it.
 
-**A failed or interrupted restore leaves a partial folder or ZIP behind.** It can look like a world. Never start a
-server on it. Delete it and restore again to a fresh destination.
+**A failed or interrupted restore leaves a partial folder or ZIP behind.** It can look like a world. A partial ZIP can
+even open and pass an integrity test while files are missing. Never start a server on either. Delete it and restore
+again to a fresh destination.
 
 ## Make restores faster
 
@@ -53,7 +54,7 @@ soho index backups
 ```
 
 The tables (`*.soho-idx1` and `restore.soho-map1`) take extra space and can be left out of a copy of the repository.
-If they are missing, out of date or corrupt, Soho reads the manifests instead.
+If the combined table is missing, out of date or corrupt, Soho uses the per-snapshot tables, or else the manifests.
 
 To see how long opening and restoring take, set `SOHO_TIMING`:
 
