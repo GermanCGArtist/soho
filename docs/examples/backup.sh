@@ -1,6 +1,7 @@
 #!/bin/sh
 # Verify a Soho repository, back up a stopped world into it, then verify again.
 # Usage: ./backup.sh <world folder or zip> <repository folder> [new folder for a test restore]
+# Use the third argument regularly: only a restore proves that the snapshot can be restored.
 # Put soho on your PATH, or set SOHO to the executable.
 set -eu
 
@@ -19,16 +20,19 @@ if [ -e "$repo/pending" ]; then
     exit 1
 fi
 
-# A backup into a damaged repository can report success and still be impossible to restore.
+# Stops on damage that verify can see. It cannot see a lost or deleted snapshot folder: if one is gone, or repair
+# cannot fix a damaged one, start a new repository. Backups there can succeed and still be impossible to restore.
 "$soho" verify "$repo"
 
 # Sortable and free of characters that Soho rejects in an ID.
 id=$(date -u +%Y-%m-%d_%H-%M-%SZ)
 "$soho" backup "$repo" "$world" "$id"
 "$soho" verify "$repo"
-echo "Backup $id finished and the repository verified."
+echo "Backup $id written and the repository files passed verify."
 
 if [ $# -ge 3 ]; then
     "$soho" restore "$repo" "$id" "$3"
     echo "Restored $id to $3. Check it, then delete it yourself."
+else
+    echo "Restore not tested. Give a new folder as third argument to test it."
 fi

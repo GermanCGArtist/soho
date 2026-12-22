@@ -36,8 +36,10 @@ snapshot when it looks for unchanged files. Other names still give correct backu
 ## Steps
 
 1. Stop the server.
-2. Check the repository before you add to it. A backup into a damaged repository can report success and still be
-   impossible to restore. If this prints an error, see [verify and repair](verify-and-repair.md).
+2. Check the repository before you add to it. If this prints an error, see
+   [verify and repair](verify-and-repair.md). `verify` does not notice a lost or deleted snapshot folder. If one is
+   gone, or repair cannot fix a damaged one, [start a new repository](verify-and-repair.md#when-to-stop-using-a-repository):
+   further backups can succeed, even pass `verify`, and still be impossible to restore.
 
    ```sh
    soho verify backups
@@ -62,7 +64,7 @@ snapshot when it looks for unchanged files. Other names still give correct backu
    ```
 
 5. Start the server again.
-6. From time to time, [test a restore](restore.md).
+6. [Test a restore](restore.md) regularly. It is the only proof that a snapshot can be restored.
 
 ## Storage modes
 
@@ -84,7 +86,8 @@ always stored as whole files.
 ## A script for every backup
 
 [backup.ps1](../examples/backup.ps1) and [backup.sh](../examples/backup.sh) create the repository when it is missing,
-pick a sortable ID, verify, back up and verify again. They do not stop or start your server.
+pick a sortable ID, verify, back up and verify again. They do not stop or start your server. Give a third argument
+(`-TestRestore` in PowerShell) with a new folder to also restore the snapshot there; do this regularly.
 
 ```powershell
 .\docs\examples\backup.ps1 -World world -Repo backups
@@ -111,7 +114,8 @@ Here only 10671 new bytes of data were stored for a world of 1245733 bytes.
 
 - There is no way to delete old snapshots. **Never remove a folder inside the repository.** Later snapshots use data
   stored by earlier ones. When a repository gets too large, start a new one.
-- A backup that fails or is interrupted leaves a `pending` folder that blocks the next backup. See
+- A backup that fails after it started writing, or is interrupted, leaves a `pending` folder that blocks the next
+  backup. See
   [troubleshooting](../troubleshooting.md#error-cannot-create-a-file-when-that-file-already-exists-os-error-183).
 
 Related: [backup command](../reference/commands.md#backup).

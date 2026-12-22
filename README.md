@@ -8,9 +8,9 @@ Soho is an experimental command-line tool that makes lossless, deduplicated back
 - Test restores. A successful `soho verify` does not prove that every snapshot can be restored
   ([what it checks](docs/guides/verify-and-repair.md#what-verify-does-not-check)).
 - Stop the server before you back up a world folder. Soho does not notice files that change while it reads them.
-- After repository damage that `soho repair` cannot fix, stop using that repository for new backups. A new backup can
-  report success and still be impossible to restore
-  ([details](docs/guides/verify-and-repair.md#when-repair-cannot-fix-it)).
+- If a snapshot folder is lost or deleted, or `soho repair` cannot fix a damaged one, stop using that repository for
+  new backups. They can succeed, even pass `verify`, and still be impossible to restore. Start a new repository
+  ([details](docs/guides/verify-and-repair.md#when-to-stop-using-a-repository)).
 - Put nothing of your own into the repository folder. Any extra folder in it stops most commands.
 - Repositories are not encrypted.
 
