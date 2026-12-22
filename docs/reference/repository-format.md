@@ -17,6 +17,9 @@ REPO/
   pending/                  a backup that has not finished
 ```
 
+Interrupted work can leave `rebuild.tmp/` (from `measure`), `recovery` in a snapshot folder (from `repair`), and files
+ending in `.tmp` or `.idx-tmp-<number>` (from `index`).
+
 Every other folder in `REPO` is treated as a snapshot folder. Published snapshot folders are never changed by later
 backups, and there is no pruning.
 

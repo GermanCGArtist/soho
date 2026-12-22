@@ -48,7 +48,11 @@ The ID contains `/`.
 
 ## Error: unsafe path: NAME
 
-The ID, or a file or ZIP entry name, contains `\`, `:`, a `.` or `..` part, or ends in a dot or space. Rename it.
+The ID, or a file or ZIP entry name, contains `\`, `:`, a `.` or `..` part, or ends in a dot or space. Rename it. If the
+name came from a file or ZIP entry, move `REPO/pending` out of the repository before the next backup.
+
+`Compress-Archive` in Windows PowerShell 5.1 writes entry names with `\`, which Soho rejects. Back up the folder itself,
+or create the ZIP with another tool.
 
 ## Error: unknown mode
 
@@ -70,11 +74,12 @@ same for ZIP input. Then move `REPO/pending` out of the repository.
 ## Error: encrypted, linked, malformed directory or non UTF-8 entry
 
 A ZIP entry is encrypted, is a link, has a name that is not UTF-8, or is a folder entry that declares data. Extract the
-ZIP and back up the folder instead, after checking what is in it.
+ZIP and back up the folder instead, after checking what is in it. Move `REPO/pending` out of the repository first.
 
 ## Error: unsupported ZIP codec
 
-The ZIP uses a compression other than stored or deflate. Extract it and back up the folder, or create it again.
+The ZIP uses a compression other than stored or deflate. Extract it and back up the folder, or create it again. Move
+`REPO/pending` out of the repository first.
 
 ## Error: invalid Zip archive: Could not find EOCD
 
@@ -83,7 +88,8 @@ the same kind of problem.
 
 ## Error: invalid ZIP entry NAME
 
-The size or checksum of an entry does not match. The ZIP is damaged; get it again.
+The size or checksum of an entry does not match. The ZIP is damaged; get it again. Move `REPO/pending` out of the
+repository first.
 
 ## Error: insufficient disk space
 
@@ -112,6 +118,7 @@ One of the two manifest copies differs. Run `soho repair`. `bad mirror` is the s
 
 On `restore` or `replay`: data the snapshot needs is gone, for example because an earlier snapshot folder was deleted
 or damaged. `verify` can report nothing in this case. Restore the missing folder from a copy of the repository.
+Otherwise [stop using the repository for new backups](guides/verify-and-repair.md#when-to-stop-using-a-repository).
 
 ## Error: mapping pack: ...
 
@@ -122,9 +129,25 @@ A pack file needed for a restore cannot be opened. Run `soho verify` and `soho r
 The restored content of this file does not match. The data is damaged. Run `soho verify`, then
 [repair](guides/verify-and-repair.md). The destination holds a partial restore; delete it.
 
+## Data corruption detected, Unknown frame descriptor, Dictionary mismatch
+
+From `restore`, `replay` or `audit`, after `Error: `. Related texts are `Dictionary is corrupted`,
+`Src size is incorrect`, `Unsupported frame parameter` and, from `audit`, `failed to fill whole buffer`. A pack is
+damaged. Run `soho verify`, then [repair](guides/verify-and-repair.md), and delete any partial output.
+
+## audit panics with `no entry found for key`
+
+`soho audit` does not print an `Error:` line when data is gone, for example after a lost snapshot folder. It stops
+with a panic message and exit code 101. See [missing object](#error-missing-object).
+
+## `[Soho] RECORDING STOPPED. History incomplete: ...`
+
+In the server log. See [if recording stops](guides/record-a-server.md#if-recording-stops).
+
 ## Error: unknown version
 
-The `SOHO` marker does not contain `1`.
+The `SOHO` marker does not contain `1`. If this is a Soho repository of format v1, `soho repair REPO` rewrites the
+marker.
 
 ## Error: The system cannot find the file specified. (os error 2)
 
@@ -174,11 +197,13 @@ similar things. Run `soho --help`.
 
 | Message | Command | Meaning and fix |
 |---|---|---|
-| `duplicate name` | `backup` | the ZIP holds the same entry twice. Extract it and back up the folder |
+| `duplicate name` | `backup` | two inputs have the same name. Move `REPO/pending` out. A ZIP with a repeated entry does not give this message: only one of the entries is stored, without a warning |
 | `non UTF-8` | `backup` | a file name is not valid UTF-8. Rename it |
 | `pack mismatch`, `manifest mismatch` | `backup` | the data read back differs from what was written. Check the drive, move `pending` away |
-| `repair mismatch` | `repair` | the pack rebuilt from parity is wrong, so more than one pack is damaged. See [verify and repair](guides/verify-and-repair.md#when-repair-cannot-fix-it) |
+| `repair mismatch` | `repair` | the other packs passed their check, but the rebuilt one does not match. Suspect the drive, the memory or a change during the repair. Move the `recovery` file that stays in the snapshot folder out before you retry |
 | `short pack` | `restore`, `replay` | a pack is shorter than expected. Run `soho repair` |
+| `invalid chunk length`, `invalid region header`, `missing chunk offset` | `replay` | a region or chunk record is not what its header says. Run `soho verify`; if that passes, the region was already like this when it was backed up |
+| `cache size overflow` | `replay` | `--cache-mib` is too large. Use a smaller value |
 | `header hash`, `unknown layout`, `incomplete region` | `audit` | stored region data does not fit. Run `soho verify` |
 | `missing external chunk` | `replay` | a `.mcc` file that belongs to a chunk is not in the snapshot |
 | `bad replay object` | `replay` | stored data is damaged. Run `soho verify` |

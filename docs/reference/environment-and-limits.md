@@ -32,12 +32,13 @@ Sizes with GB are decimal, GiB and MiB are binary.
 | Free space during backup and `index` | more than 2 GB beyond what is being written | `insufficient disk space` |
 | `measure`: repository plus the restored world | below 396 GB, plus the free space rule | `budget` |
 | `follow`: size of one snapshot | below 16 GB | `budget` |
+| `follow`: repository plus snapshot | below 396 GB | `budget` |
+| `follow`: free space on the scratch drive | more than 2 GB beyond the snapshot | `insufficient disk space` |
 | `SOHO_READ_AHEAD` | 0 to 16 | `read ahead must be 0..16` |
 | Coordinates per replay request | 4096 | `maximum 4096 coordinates` |
 | Decompressed chunk in replay | 64 MiB | `invalid NBT size`, `large raw chunk` |
 
-A ZIP folder entry that declares a size but holds no data, which some export tools write, is rejected as a malformed
-directory.
+A ZIP folder entry that declares a size above 0 is rejected as a malformed directory.
 
 Memory: a backup reads up to 32 files at once into memory. Opening a repository keeps an index of all stored pieces;
 large histories can need several GB.

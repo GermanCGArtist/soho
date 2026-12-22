@@ -14,7 +14,8 @@ soho follow REPO DAYS_DIRECTORY SCRATCH_PREFIX
 `soho`, `soho help`, `soho -h` and `soho --help` print this list with the version.
 
 A command that succeeds exits with code 0. A failure prints `Error: ...` and exits with code 1. Except for `init`,
-`trial` and `follow`, a command locks the repository while it runs, so only one can use it at a time.
+`trial` and `follow`, a command locks the repository while it runs, so only one can use it at a time. `audit` is an
+exception to the exit codes: when data is missing it panics and exits with code 101.
 
 | Command | Changes the repository | Output |
 |---|---|---|
@@ -209,5 +210,6 @@ soho follow REPO DAYS_DIRECTORY SCRATCH_PREFIX
 ```
 
 Like `measure` while another process imports. It waits up to 15 minutes for each snapshot, then restores to
-`SCRATCH_PREFIX-<number>-<rep>` and removes it. The prefix must not exist, must not start with the repository path,
-and must contain a folder part (`./scratch`, not `scratch`). A snapshot must be smaller than 16 GB.
+`SCRATCH_PREFIX-<number>-<rep>` and removes it. The prefix must not exist and must not start with the repository path
+as you typed it (only the text is compared: with repository `fb`, `fb/s` is rejected but `./fb/s` is accepted, so check
+yourself that it is outside). It must contain a folder part (`./scratch`, not `scratch`). A snapshot must be smaller than 16 GB.
